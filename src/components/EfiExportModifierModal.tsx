@@ -17,12 +17,17 @@ import {
 } from '@/lib/excelExportService';
 import { getImportStations } from '@/lib/stationsService';
 import { SabanaTariffDef } from './SabanaTariffManagerModal';
+import { listEfiTariffs, efiTariffName, efiTariffDeleted, EFI_TARIFFS_KEY, mergeEfiRowConfig } from '@/lib/efiExportManagement';
+import { EfiTariffStations } from './EfiTariffStations';
 
 interface EfiExportModifierModalProps {
   isOpen: boolean;
   onClose: () => void;
   selectedDate: string;
   previewRows: (string | number | null)[][];
+  managementRows: (string | number | null)[][];
+  onSetRowActive: (key: string, active: boolean) => Promise<void>;
+  onSetTariffActive: (name: string, active: boolean) => Promise<void>;
   columnInitialDate: string;
   columnFinalDate: string;
   onSaveOverride: (
@@ -32,7 +37,7 @@ interface EfiExportModifierModalProps {
     targetTariff?: string,
     targetStation?: string
   ) => void | Promise<void>;
-  onAddRow: (newRow: EfiExportAddedRow) => void;
+  onAddRow: (newRow: EfiExportAddedRow) => Promise<void>;
   onAddTariffBlock: (
     tariffName: string,
     codeA: number,
@@ -40,10 +45,10 @@ interface EfiExportModifierModalProps {
     pago: string,
     markup: number,
     sourceType?: string
-  ) => void;
-  onDeleteRow: (rowKey: string) => void;
-  onDeleteTariffBlock: (tariffName: string) => void;
-  onResetAll: () => void;
+  ) => Promise<void>;
+  onDeleteRow: (rowKey: string) => Promise<void>;
+  onDeleteTariffBlock: (tariffName: string) => Promise<void>;
+  onResetAll: () => Promise<void>;
   comprasPurchases?: Record<string, { sale?: string; curr?: string; min?: string; avg?: string }>;
   specialRates?: any[];
   postesData?: any;
@@ -77,6 +82,9 @@ export function EfiExportModifierModal({
   onClose,
   selectedDate,
   previewRows,
+  managementRows,
+  onSetRowActive,
+  onSetTariffActive,
   onSaveOverride,
   columnInitialDate,
   columnFinalDate,
@@ -92,7 +100,8 @@ export function EfiExportModifierModal({
   initialSelectedRow = null,
 }: EfiExportModifierModalProps) {
   const formulaAccess = useFormulaAccess();
-  const [activeTab, setActiveTab] = useState<'modify' | 'add' | 'delete' | 'picker'>('modify');
+  const [activeTab, setActiveTab] = useState<'modify' | 'add' | 'delete' | 'picker' | 'stations'>('modify');
+  const [managedTariff, setManagedTariff] = useState('');
 
   // Reactivity tracker for changes in Sábana de Precios or EFI Export
   const [sabanaVersion, setSabanaVersion] = useState(0);
@@ -136,6 +145,7 @@ export function EfiExportModifierModal({
   // Dynamic list of ALL sources for the "Origen de Datos Base" dropdown
   const allAvailableSources = useMemo<EfiSourceOption[]>(() => {
     const list: EfiSourceOption[] = [];
+    list.push({ id: 'UNASSIGNED', window: 'EFI Export', label: 'Sin origen: configurar después', description: 'La fila se conserva sin precio hasta que elijas un origen o un precio manual.' });
 
     // 1. Predeterminado de Sábana
     list.push({
@@ -325,28 +335,14 @@ export function EfiExportModifierModal({
     return list;
   }, [sabanaTariffsData, previewRows]);
 
-  // List of unique tariffs in previewRows + all custom standard and special tariffs from Sábana
-  const availableTariffs = useMemo(() => {
-    const setT = new Set<string>();
-    previewRows.slice(1).forEach((r) => {
-      const t = r[8];
-      if (t && typeof t === 'string' && t.trim() !== '') {
-        setT.add(t.trim());
-      }
-    });
-
-    // Also include all custom standard and special tariffs from Sábana
-    sabanaTariffsData.cStd.forEach((c) => {
-      const raw = c.name.toUpperCase().trim();
-      setT.add(raw.startsWith('TARIFA') ? raw : `TARIFA ${raw}`);
-    });
-    sabanaTariffsData.cSpec.forEach((c) => {
-      const raw = c.name.toUpperCase().trim();
-      setT.add(raw.startsWith('TARIFA') ? raw : `TARIFA ${raw}`);
-    });
-
-    return Array.from(setT);
-  }, [previewRows, sabanaTariffsData]);
+  const managementConfig = useMemo(() => ({ ...loadEfiExportOverrides(),
+    catalog: workspaceStorage.readJson<Record<string, any>>(EFI_TARIFFS_KEY) || {},
+  }), [sabanaVersion, previewRows, managementRows]);
+  const allManagedTariffs = useMemo(() => listEfiTariffs({
+    [EFI_TARIFFS_KEY]: managementConfig.catalog, efi_export_added_rows_v1: managementConfig.addedRows,
+    efi_export_deleted_tariffs_v1: managementConfig.deletedTariffs,
+  }, managementRows), [managementRows, managementConfig]);
+  const availableTariffs = useMemo(() => allManagedTariffs.filter(name => !efiTariffDeleted(managementConfig.deletedTariffs, name)), [allManagedTariffs, managementConfig]);
 
   // Scope selection: 'ROW' | 'TARIFF' | 'STATION'
   const [modifyScope, setModifyScope] = useState<'ROW' | 'TARIFF' | 'STATION'>('ROW');
@@ -368,8 +364,6 @@ export function EfiExportModifierModal({
   const [newRowStationId, setNewRowStationId] = useState<number>(73);
   const [newRowTariff, setNewRowTariff] = useState<string>('TARIFA 12');
   const [newRowProd, setNewRowProd] = useState<number>(1);
-  const [newRowInitialDate, setNewRowInitialDate] = useState<string>('01/08/2025');
-  const [newRowFinalDate, setNewRowFinalDate] = useState<string>('20/08/2025');
   const [newRowPvp, setNewRowPvp] = useState<string>('1.800');
   const [newRowPago, setNewRowPago] = useState<string>('MENSUAL');
   const [newRowCodeA, setNewRowCodeA] = useState<string>('6');
@@ -380,10 +374,14 @@ export function EfiExportModifierModal({
   const [newBlockCodeA, setNewBlockCodeA] = useState<string>('99');
   const [newBlockProd, setNewBlockProd] = useState<number>(1);
   const [newBlockPago, setNewBlockPago] = useState<string>('MENSUAL');
-  const [newBlockMarkup, setNewBlockMarkup] = useState<string>('0.024');
+  const [newBlockMarkup, setNewBlockMarkup] = useState<string>('0');
+  const [newBlockSource, setNewBlockSource] = useState('UNASSIGNED');
 
   // Delete Tab state
-  const [tariffToDelete, setTariffToDelete] = useState<string>('TARIFA 85');
+  const [tariffToDelete, setTariffToDelete] = useState<string>('TARIFA 12');
+  useEffect(() => {
+    if (!availableTariffs.includes(tariffToDelete)) setTariffToDelete(availableTariffs[0] || '');
+  }, [availableTariffs, tariffToDelete]);
 
   // Picker search
   const [pickerSearch, setPickerSearch] = useState('');
@@ -393,6 +391,14 @@ export function EfiExportModifierModal({
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const savingRef = useRef(false);
+  const runMutation = async (action: () => Promise<void>, message: string, after?: () => void) => {
+    if (savingRef.current) return;
+    savingRef.current = true; setIsSaving(true); setSaveError(''); setSuccessMsg(null);
+    try { await action(); setSuccessMsg(message); after?.(); }
+    catch (error) { setSaveError('No se pudo guardar: ' + (error as Error).message); }
+    finally { savingRef.current = false; setIsSaving(false); }
+  };
 
   // Sync with initialSelectedRow if provided
   useEffect(() => {
@@ -401,7 +407,7 @@ export function EfiExportModifierModal({
       setSelectedTariff(initialSelectedRow.tarifa);
       setSelectedStationId(initialSelectedRow.stationId);
       setSelectedProd(initialSelectedRow.prod);
-      setManualPriceConIva(initialSelectedRow.pvp.toFixed(3).replace('.', ','));
+      setManualPriceConIva(Number.isFinite(initialSelectedRow.pvp) ? initialSelectedRow.pvp.toFixed(3).replace('.', ',') : '');
       setPagoType(initialSelectedRow.pago);
       setCodeAValue(String(initialSelectedRow.codeA));
     }
@@ -429,13 +435,16 @@ export function EfiExportModifierModal({
   };
 
   useEffect(() => {
-    const configs = loadEfiExportOverrides().overrides;
+    const config = loadEfiExportOverrides();
+    const configs = config.overrides;
+    const added = config.addedRows.find(row => row.tarifa === selectedTariff && row.stationId === selectedStationId && row.prod === selectedProd);
     const short = selectedTariff.replace(/^TARIFA\s+/, '').trim();
-    const cfg = configs[`${selectedTariff}::${selectedStationId}::${selectedProd}`] || configs[`${selectedTariff}::${selectedStationId}`] || configs[`${short}::${selectedStationId}::${selectedProd}`] || configs[`${short}::${selectedStationId}`];
+    const savedOverride = configs[`${selectedTariff}::${selectedStationId}::${selectedProd}`] || configs[`${selectedTariff}::${selectedStationId}`] || configs[`${short}::${selectedStationId}::${selectedProd}`] || configs[`${short}::${selectedStationId}`];
+    const cfg = mergeEfiRowConfig(added, savedOverride);
     const row = previewRows.find(r => r[8] === selectedTariff && r[1] === selectedStationId && r[2] === selectedProd);
     const picked = pendingSourcePick.current;
     pendingSourcePick.current = null;
-    const linked = cfg?.priceMode === 'SOURCE' || (cfg?.sourceType && cfg.sourceType !== 'MANUAL');
+    const linked = cfg?.priceMode === 'SOURCE' || (cfg?.priceMode !== 'DIRECT' && cfg?.sourceType && cfg.sourceType !== 'MANUAL');
     setEditPriceMode(picked || linked || !cfg ? 'SOURCE' : 'DIRECT');
     setSourceType(picked || (linked ? cfg?.sourceType || 'DEFAULT' : 'DEFAULT'));
     setMarkupDiff(String(cfg?.markupDiff ?? 0).replace('.', ','));
@@ -468,9 +477,12 @@ export function EfiExportModifierModal({
   }, [editPriceMode, manualPriceConIva, sourceType, markupDiff, currentStation, liveContext, previewRows, selectedTariff, selectedProd]);
 
   const handleSaveModification = async () => {
+    if (savingRef.current) return;
+    if (!previewRows.some(row => row[8] === selectedTariff && row[1] === selectedStationId && row[2] === selectedProd)) { setSaveError('Esta fila no está incluida. Usa Gestionar estaciones o Añadir fila.'); return; }
     const finalPvp = previewComputedPvp;
     if (!Number.isFinite(finalPvp)) return;
-    const finalCodeA = parseInt(codeAValue) || 6;
+    const finalCodeA = Number(codeAValue);
+    if (!codeAValue.trim() || !Number.isSafeInteger(finalCodeA) || finalCodeA < 0) { setSaveError('Indica un código A entero válido.'); return; }
     const finalProdNum = selectedProd;
     const finalDiff = parseFloat(markupDiff.replace(',', '.')) || 0;
 
@@ -489,7 +501,7 @@ export function EfiExportModifierModal({
 
     const targetKey = `${selectedTariff}::${selectedStationId}::${finalProdNum}`;
 
-    setIsSaving(true); setSaveError(''); setSuccessMsg(null);
+    savingRef.current = true; setIsSaving(true); setSaveError(''); setSuccessMsg(null);
     try {
     await onSaveOverride(
       targetKey,
@@ -508,56 +520,50 @@ export function EfiExportModifierModal({
     );
     setTimeout(() => setSuccessMsg(null), 3000);
     } catch (error) { setSaveError('No se pudo confirmar el guardado en PostgreSQL. Los cambios siguen pendientes: ' + (error as Error).message); }
-    finally { setIsSaving(false); }
+    finally { savingRef.current = false; setIsSaving(false); }
   };
 
   const handleCreateNewRow = () => {
-    const pvpNum = parseFloat(newRowPvp.replace(',', '.')) || 0;
-    const codeANum = parseInt(newRowCodeA) || 6;
-    const stObj = importStations.find((s) => s.id === newRowStationId) || importStations[0];
-
-    const newRow: EfiExportAddedRow = {
-      id: `custom_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
-      codeA: codeANum,
-      stationId: newRowStationId,
-      prod: newRowProd,
-      initialDate: newRowInitialDate,
-      finalDate: newRowFinalDate,
-      pvp: pvpNum,
-      stationName: stObj.name,
-      pago: newRowPago,
-      tarifa: newRowTariff.toUpperCase().trim(),
+    const pvp = Number(newRowPvp.replace(',', '.'));
+    const codeA = Number(newRowCodeA);
+    const station = importStations.find(st => st.id === newRowStationId && !st.isZero);
+    if (!station || !newRowPvp.trim() || !Number.isFinite(pvp) || pvp < 0 || !newRowCodeA.trim() || !Number.isSafeInteger(codeA) || codeA < 0) {
+      setSaveError('Revisa la estación, el código A y el precio de la nueva fila.'); return;
+    }
+    const row: EfiExportAddedRow = {
+      id: 'custom_' + Date.now(), codeA, stationId: station.id, prod: newRowProd,
+      initialDate: columnInitialDate, finalDate: columnFinalDate, pvp,
+      stationName: station.name, pago: newRowPago, tarifa: newRowTariff.toUpperCase().trim(),
     };
-
-    onAddRow(newRow);
-    setSuccessMsg(`Fila añadida con éxito a ${newRow.tarifa} para ${newRow.stationName}`);
-    setTimeout(() => setSuccessMsg(null), 3000);
+    void runMutation(() => onAddRow(row), 'Fila guardada en PostgreSQL.', () => {
+      setManagedTariff(row.tarifa); setActiveTab('stations');
+    });
   };
 
   const handleCreateNewTariffBlock = () => {
-    if (!newBlockName.trim()) {
-      alert('Por favor, ingresa un nombre para la nueva tarifa.');
-      return;
+    let name: string;
+    try { name = efiTariffName(newBlockName); }
+    catch (error) { setSaveError((error as Error).message); return; }
+    const codeA = Number(newBlockCodeA);
+    const margin = Number(newBlockMarkup.replace(',', '.'));
+    if (!newBlockCodeA.trim() || !Number.isSafeInteger(codeA) || codeA < 0 || !newBlockMarkup.trim() || !Number.isFinite(margin)) {
+      setSaveError('Revisa el código A y el margen inicial. El margen puede ser cero.'); return;
     }
-    const cleanName = newBlockName.toUpperCase().trim().startsWith('TARIFA')
-      ? newBlockName.toUpperCase().trim()
-      : `TARIFA ${newBlockName.toUpperCase().trim()}`;
-    const codeANum = parseInt(newBlockCodeA) || 99;
-    const markupNum = parseFloat(newBlockMarkup.replace(',', '.')) || 0.024;
-
-    onAddTariffBlock(cleanName, codeANum, newBlockProd, newBlockPago, markupNum);
-    setSuccessMsg(`Bloque completo creado para ${cleanName} (56 estaciones integradas)`);
-    setTimeout(() => setSuccessMsg(null), 3000);
-    setNewBlockName('');
+    void runMutation(() => onAddTariffBlock(name, codeA, newBlockProd, newBlockPago, margin, newBlockSource),
+      'Tarifa guardada en PostgreSQL. Puedes gestionar sus estaciones y configurar cada origen.',
+      () => { setManagedTariff(name); setSelectedTariff(name); setSelectedProd(newBlockProd); setNewBlockName(''); setActiveTab('stations'); });
   };
 
   const handleDeleteTariff = () => {
-    if (!confirm(`¿Confirmas eliminar todo el bloque de ${tariffToDelete} de la exportación?`)) {
-      return;
-    }
-    onDeleteTariffBlock(tariffToDelete);
-    setSuccessMsg(`Bloque ${tariffToDelete} eliminado de la exportación.`);
-    setTimeout(() => setSuccessMsg(null), 3000);
+    if (!availableTariffs.includes(tariffToDelete)) { setSaveError('Selecciona una tarifa activa para eliminar.'); return; }
+    if (!confirm(`¿Confirmas eliminar todo el bloque de ${tariffToDelete} de la exportación?`)) return;
+    void runMutation(() => onDeleteTariffBlock(tariffToDelete), 'Tarifa eliminada de EFI Export.', () => {
+      setManagedTariff(tariffToDelete); setActiveTab('stations');
+    });
+  };
+  const editManagedRow = (row: (string | number | null)[]) => {
+    setSelectedTariff(String(row[8])); setSelectedStationId(Number(row[1])); setSelectedProd(Number(row[2]));
+    setModifyScope('ROW'); setActiveTab('modify'); setSaveError('');
   };
 
   if (!isOpen) return null;
@@ -588,7 +594,7 @@ export function EfiExportModifierModal({
             </div>
           </div>
           <button
-            onClick={onClose}
+            disabled={isSaving} onClick={onClose}
             aria-label="Cerrar modificación EFI"
             className="p-2 text-slate-400 hover:text-white rounded-xl hover:bg-slate-800/80 transition-colors"
           >
@@ -599,7 +605,7 @@ export function EfiExportModifierModal({
         {/* Tab Navigation */}
         <div className="flex items-center space-x-2 px-6 pt-3 border-b border-slate-800 bg-slate-950/30 overflow-x-auto">
           <button
-            onClick={() => setActiveTab('modify')}
+            disabled={isSaving} onClick={() => setActiveTab('modify')}
             className={`flex items-center space-x-2 px-4 py-2.5 rounded-t-xl text-xs font-bold transition-all border-b-2 ${
               activeTab === 'modify'
                 ? 'border-emerald-400 text-emerald-300 bg-slate-900 shadow-sm'
@@ -645,10 +651,15 @@ export function EfiExportModifierModal({
             <MousePointerClick className="h-4 w-4" />
             <span>4. 🎯 Modo Señalar en Ventanas</span>
           </button>
+          <button type="button" disabled={isSaving} onClick={() => { setManagedTariff(selectedTariff); setActiveTab('stations'); }}
+            className={`px-4 py-2.5 text-xs font-bold whitespace-nowrap border-b-2 ${activeTab === 'stations' ? 'border-blue-400 text-blue-300' : 'border-transparent text-slate-400'}`}>
+            Gestionar estaciones
+          </button>
         </div>
 
         {/* Content Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-6">
+        <div className="flex-1 min-h-0 overflow-y-auto p-6">
+        <fieldset disabled={isSaving} className="min-w-0 space-y-6">
           
           {saveError && <p role="alert" className="text-rose-300 text-sm">{saveError}</p>}
           {/* Toast Notification */}
@@ -734,7 +745,7 @@ export function EfiExportModifierModal({
                     disabled={modifyScope === 'TARIFF'}
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white font-mono focus:border-emerald-400 focus:outline-none disabled:opacity-50"
                   >
-                    {importStations.map((st) => (
+                    {importStations.filter(st => !st.isZero).map((st) => (
                       <option key={st.id} value={st.id}>
                         {st.id} — {st.name}
                       </option>
@@ -925,6 +936,12 @@ export function EfiExportModifierModal({
                   <span>{isSaving ? 'Guardando en PostgreSQL…' : 'Aplicar y Guardar Modificación'}</span>
                 </button>
               </div>
+              {modifyScope === 'ROW' && <button type="button" disabled={isSaving} onClick={() => {
+                if (confirm('¿Quitar esta estación y producto de la tarifa seleccionada?')) {
+                  void runMutation(() => onDeleteRow(`${selectedTariff}::${selectedStationId}::${selectedProd}`), 'Fila excluida de EFI Export.',
+                    () => { setManagedTariff(selectedTariff); setActiveTab('stations'); });
+                }
+              }} className="rounded-xl border border-rose-500/30 px-4 py-2 text-xs font-bold text-rose-300">Quitar esta estación de la tarifa</button>}
             </div>
           )}
 
@@ -946,7 +963,7 @@ export function EfiExportModifierModal({
                     addMode === 'BLOCK' ? 'bg-purple-500 text-white shadow' : 'bg-slate-950 text-slate-400 hover:text-white'
                   }`}
                 >
-                  ➕ Añadir Bloque de Tarifa Completo (56 EESS)
+                  ➕ Añadir Bloque de Tarifa Completo ({importStations.filter(st => !st.isZero).length} EESS)
                 </button>
               </div>
 
@@ -959,11 +976,11 @@ export function EfiExportModifierModal({
                         Estación:
                       </label>
                       <select
-                        value={newRowStationId}
+                        aria-label="Estación para nueva fila" value={newRowStationId}
                         onChange={(e) => setNewRowStationId(parseInt(e.target.value))}
                         className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
                       >
-                        {importStations.map((s) => (
+                        {importStations.filter(st => !st.isZero).map((s) => (
                           <option key={s.id} value={s.id}>{s.id} — {s.name}</option>
                         ))}
                       </select>
@@ -975,7 +992,7 @@ export function EfiExportModifierModal({
                       </label>
                       <input
                         type="text"
-                        value={newRowTariff}
+                        aria-label="Tarifa para nueva fila" value={newRowTariff}
                         onChange={(e) => setNewRowTariff(e.target.value)}
                         className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
                       />
@@ -1002,7 +1019,7 @@ export function EfiExportModifierModal({
                       </label>
                       <input
                         type="text"
-                        value={newRowPvp}
+                        aria-label="Precio para nueva fila" value={newRowPvp}
                         onChange={(e) => setNewRowPvp(e.target.value)}
                         placeholder="1.800"
                         className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-emerald-300 font-bold font-mono focus:outline-none"
@@ -1015,8 +1032,7 @@ export function EfiExportModifierModal({
                       </label>
                       <input
                         type="text"
-                        value={newRowInitialDate}
-                        onChange={(e) => setNewRowInitialDate(e.target.value)}
+                        aria-label="Fecha inicial de nueva fila" value={columnInitialDate} readOnly
                         className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
                       />
                     </div>
@@ -1027,8 +1043,7 @@ export function EfiExportModifierModal({
                       </label>
                       <input
                         type="text"
-                        value={newRowFinalDate}
-                        onChange={(e) => setNewRowFinalDate(e.target.value)}
+                        aria-label="Fecha final de nueva fila" value={columnFinalDate} readOnly
                         className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
                       />
                     </div>
@@ -1072,7 +1087,7 @@ export function EfiExportModifierModal({
                 </div>
               ) : (
                 <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-5 space-y-4">
-                  <h4 className="text-xs font-black uppercase text-purple-300">Nuevo Bloque de Tarifa Completo (56 EESS)</h4>
+                  <h4 className="text-xs font-black uppercase text-purple-300">Nuevo Bloque de Tarifa Completo ({importStations.filter(st => !st.isZero).length} EESS)</h4>
                   <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
                     <div>
                       <label className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
@@ -1080,7 +1095,7 @@ export function EfiExportModifierModal({
                       </label>
                       <input
                         type="text"
-                        value={newBlockName}
+                        aria-label="Nombre de nueva tarifa EFI" value={newBlockName}
                         onChange={(e) => setNewBlockName(e.target.value)}
                         placeholder="Ej: TARIFA FLOTA VIP"
                         className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
@@ -1093,7 +1108,7 @@ export function EfiExportModifierModal({
                       </label>
                       <input
                         type="number"
-                        value={newBlockCodeA}
+                        aria-label="Código A de nueva tarifa EFI" value={newBlockCodeA}
                         onChange={(e) => setNewBlockCodeA(e.target.value)}
                         className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
                       />
@@ -1105,7 +1120,7 @@ export function EfiExportModifierModal({
                       </label>
                       <input
                         type="text"
-                        value={newBlockMarkup}
+                        aria-label="Margen de nueva tarifa EFI" value={newBlockMarkup}
                         onChange={(e) => setNewBlockMarkup(e.target.value)}
                         placeholder="0.024"
                         className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
@@ -1131,7 +1146,7 @@ export function EfiExportModifierModal({
                         Producto:
                       </label>
                       <select
-                        value={newBlockProd}
+                        aria-label="Producto de nueva tarifa EFI" value={newBlockProd}
                         onChange={(e) => setNewBlockProd(parseInt(e.target.value))}
                         className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
                       >
@@ -1142,6 +1157,14 @@ export function EfiExportModifierModal({
                     </div>
                   </div>
 
+                  <label className="block text-xs font-bold text-slate-300">
+                    Origen inicial de la nueva tarifa
+                    <select aria-label="Origen inicial de nueva tarifa EFI" value={newBlockSource} onChange={event => setNewBlockSource(event.target.value)}
+                      className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-sm">
+                      {allAvailableSources.filter(source => source.id !== 'DEFAULT').map(source => <option key={source.id} value={source.id}>{source.label}</option>)}
+                    </select>
+                  </label>
+                  <p className="text-xs text-slate-400">La tarifa no necesita existir en Sábana. Puedes crearla sin origen y configurarlo después por estación; las filas pendientes no se exportan hasta completar sus precios o excluirlas.</p>
                   <div className="flex justify-end pt-2">
                     <button
                       onClick={handleCreateNewTariffBlock}
@@ -1156,6 +1179,12 @@ export function EfiExportModifierModal({
             </div>
           )}
 
+          {activeTab === 'stations' && <EfiTariffStations tariffs={allManagedTariffs} selected={managedTariff}
+            onSelect={setManagedTariff} rows={managementRows} deletedRows={managementConfig.deletedRows}
+            deletedTariffs={managementConfig.deletedTariffs} saving={isSaving}
+            onSetActive={(key, active) => void runMutation(() => onSetRowActive(key, active), active ? 'Estación incluida en EFI Export.' : 'Estación excluida de EFI Export.')}
+            onRestore={name => void runMutation(() => onSetTariffActive(name, true), 'Tarifa restaurada en EFI Export.')}
+            onEdit={editManagedRow} />}
           {/* TAB 3: QUITAR DATOS Y RESTABLECER */}
           {activeTab === 'delete' && (
             <div className="space-y-6">
@@ -1172,7 +1201,7 @@ export function EfiExportModifierModal({
 
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
                   <select
-                    value={tariffToDelete}
+                    aria-label="Tarifa EFI para eliminar" value={tariffToDelete}
                     onChange={(e) => setTariffToDelete(e.target.value)}
                     className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none max-w-sm"
                   >
@@ -1204,9 +1233,7 @@ export function EfiExportModifierModal({
                 <button
                   onClick={() => {
                     if (confirm('¿Deseas restablecer todas las modificaciones y volver al 100% a los datos de la Sábana de Precios?')) {
-                      onResetAll();
-                      setSuccessMsg('Todos los datos han sido restablecidos a los valores de la Sábana de Precios.');
-                      setTimeout(() => setSuccessMsg(null), 3000);
+                      void runMutation(onResetAll, 'Configuración de EFI Export restablecida.');
                     }
                   }}
                   className="flex items-center space-x-2 px-5 py-2.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 rounded-xl text-xs font-bold transition-all"
@@ -1482,6 +1509,7 @@ export function EfiExportModifierModal({
             </div>
           )}
 
+        </fieldset>
         </div>
 
         {/* Footer */}
@@ -1490,7 +1518,7 @@ export function EfiExportModifierModal({
             Total de Filas Actuales en Vista Previa: <strong className="text-slate-300 font-mono">{previewRows.length - 1}</strong>
           </span>
           <button
-            onClick={onClose}
+            disabled={isSaving} onClick={onClose}
             className="px-5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-bold transition-all"
           >
             Cerrar Ventana

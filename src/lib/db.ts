@@ -3,6 +3,7 @@ import { jsonValuesEqual } from './jsonEquality';
 import { mergeState, StateConflictError } from "./stateMerge";
 import { Pool } from 'pg';
 import { assertFormulaPermission, canManageFormulas, FormulaPermissionError } from './formulaPermissions';
+import { STATION_METADATA_KEY } from './stationMetadata';
 
 export interface ServerStatePayload {
   version: number;
@@ -270,7 +271,7 @@ export async function patchServerState(data: Record<string, any>, base: Record<s
     // Recheck a registered user's permission in the same transaction as the write.
     const permission = actor.id === '__environment_admin__' ? actor : (await client.query('SELECT role, manage_formulas AS "canManageFormulas" FROM efi_server_users WHERE id = $1 FOR SHARE', [actor.id])).rows[0];
     if (!permission || permission.role === 'VISITOR') throw new Error('Usuario sin permiso de escritura.');
-    if (reviewedVersion !== undefined && !canManageFormulas(permission)) throw new FormulaPermissionError();
+    if (reviewedVersion !== undefined && !canManageFormulas(permission) && Object.keys(data).some(key => key !== STATION_METADATA_KEY)) throw new FormulaPermissionError();
     assertFormulaPermission(current.data, next, permission);
     if (jsonValuesEqual(next, current.data)) {
       await client.query('COMMIT');

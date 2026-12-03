@@ -18,7 +18,7 @@ function definitions(key: string, value: any): any {
   if (/^efi_sabana_(custom_(standard|special|block)_tariffs|tariff_source_mapping|modified_tariffs_config|deleted_tariffs)_/.test(key)
     || key === 'efi_pdf_station_source_mapping_v1' || /^efi_custom_tariffs_(catalog_v5|list_v3|list)$/.test(key)
     || key === 'efi_deleted_tariffs_list') return value ?? null;
-  if (/^efi_export_(custom_overrides|added_rows|deleted_rows|deleted_tariffs)_/.test(key)) return value ?? null;
+  if (/^efi_export_(tariffs|custom_overrides|added_rows|deleted_rows|deleted_tariffs)_/.test(key)) return value ?? null;
   return null;
 }
 

@@ -1,6 +1,12 @@
 export interface AppRelease { version: string; date: string; title: string; changes: string[] }
 // Add a new entry for every user-facing release. Newest first; keep previous entries.
 export const APP_RELEASES: AppRelease[] = [
+  { version: 'v1.7.1', date: '03/12/2026', title: 'Direcciones y banderas editables y gestión independiente de EFI', changes: [
+    'PDFs y Clientes → Opciones y descargas → Direcciones y banderas permite editar los datos de cada estación. Se guardan en PostgreSQL y aparecen en todas las tarifas PDF, las descargas individuales y conjuntas y el Excel de cierre.',
+    'EFI Export permite crear una tarifa sin que exista en Sábana de Precios. Puedes dejar su origen pendiente y después asignar precios manuales u orígenes que se actualizan desde Compras, Postes, Sábana u otra tarifa EFI.',
+    'En Modificar exportación EFI → Gestionar estaciones puedes incluir o excluir cada estación y producto de una tarifa, editar su precio u origen y restaurar tarifas eliminadas. Las exclusiones conservan sus fórmulas.',
+    'Crear, eliminar, incluir y restaurar confirma el guardado en PostgreSQL antes de mostrar éxito. Al crear una tarifa se muestra su vista previa y se limpian los filtros que podían ocultarla. Se evitan filas duplicadas y los precios pendientes se señalan antes de descargar.',
+  ] },
   { version: 'v1.7.0', date: '13/11/2026', title: 'Importación diaria de precios desde Excel', changes: [
     'En Compras → Importar Excel puedes subir el XLSM diario y revisar los valores actuales y nuevos antes de aplicar los cambios en Compras, Postes y Sábana de Precios.',
     'El mapa inicial lee la hoja CALCULO INICIAL: GOA de Compras, Gasolina Bronco, Precio Referencia de Tarifas Especiales, GOA y gasolina de Postes, HVO, Gasóleo B y TRAJOTA Madrid sin IVA.',

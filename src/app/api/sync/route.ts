@@ -5,6 +5,8 @@ import { StateConflictError } from '@/lib/stateMerge';
 import { FormulaPermissionError } from '@/lib/formulaPermissions';
 import { PDF_EXPORT_NAMES_KEY, PDF_DOCUMENT_DATE_KEY, assertPdfExportNames, pdfValidityDate } from '@/lib/clientPdfModel';
 import { EXCEL_MAPPINGS_KEY, EXCEL_VALUES_KEY, validateExcelMappings, validateExcelValues } from '@/lib/excelImportMappings';
+import { STATION_METADATA_KEY, assertStationMetadata } from '@/lib/stationMetadata';
+import { EFI_TARIFFS_KEY, assertEfiTariffs } from '@/lib/efiExportManagement';
 
 export const dynamic = 'force-dynamic';
 
@@ -38,6 +40,8 @@ export async function POST(req: NextRequest) {
       if (data[PDF_DOCUMENT_DATE_KEY] != null && data[PDF_DOCUMENT_DATE_KEY] !== '') pdfValidityDate(data[PDF_DOCUMENT_DATE_KEY]);
       if (data[EXCEL_MAPPINGS_KEY] != null) validateExcelMappings(data[EXCEL_MAPPINGS_KEY]);
       if (data[EXCEL_VALUES_KEY] != null) validateExcelValues(data[EXCEL_VALUES_KEY]);
+      if (data[STATION_METADATA_KEY] != null) assertStationMetadata(data[STATION_METADATA_KEY]);
+      if (data[EFI_TARIFFS_KEY] != null) assertEfiTariffs(data[EFI_TARIFFS_KEY]);
     } catch (error) { return NextResponse.json({ success: false, error: (error as Error).message }, { status: 400 }); }
     const state = await patchServerState(data, baseData, user, reviewedVersion);
     return NextResponse.json({ success: true, ...state, isPostgres: true, keysCount: Object.keys(state.data).length });

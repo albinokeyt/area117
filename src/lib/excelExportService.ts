@@ -1,5 +1,6 @@
 import { getLivePriceContext, resolveLivePrice, sabanaSourceForEfiTariff } from './livePriceSources';
 import { publishedStationPrice, normalizePriceName } from './publishedPrices';
+import { efiTariffDeleted, isEfiRowDeleted, mergeEfiRowConfig } from './efiExportManagement';
 import { workspaceStorage } from '@/lib/workspaceStorage';
 import * as XLSX from 'xlsx';
 import { PROPIAS_STATIONS, COLABORADORA_STATIONS, STATION_EXCEL_COSTS } from './dataSeed';
@@ -281,7 +282,8 @@ export function buildImportacionTable(
   selectedDate: string,
   userValidFrom?: string,
   userFinalDate?: string,
-  withOverrides = true
+  withOverrides = true,
+  includeInactive = false
 ): (string | number | null)[][] {
   // 1. Cargar fuentes de datos locales
   let purchasesData: Record<string, any> = {};
@@ -1098,6 +1100,7 @@ export function buildImportacionTable(
   const overrides = withOverrides ? savedConfig.overrides : {};
 
   const rows: (string | number | null)[][] = [];
+  const rowIdentities = new Set<string>();
 
   // Fila 1: Encabezado idéntico a hoja IMPORTACION
   rows.push(['', 'ESTACION', 'PRODUCTO', 'INICIAL', 'FINAL', 'PVP', 'ESTACION', 'PAGO', 'TARIFA']);
@@ -1112,9 +1115,12 @@ export function buildImportacionTable(
     defaultPvp: number,
     stationName: string,
     defaultPago: string,
-    tarifaName: string
+    tarifaName: string,
+    addedConfig?: EfiExportRowOverride
   ) => {
-    if (deletedTariffs.includes(tarifaName)) return;
+    if (!includeInactive && efiTariffDeleted(deletedTariffs, tarifaName)) return;
+    const identity = `${tarifaName}::${stationId}::${prod}`;
+    if (rowIdentities.has(identity)) return;
 
     const rowKey1 = `${tarifaName}::${stationId}`;
     const rowKey2 = `${tarifaName}::${stationId}::${prod}`;
@@ -1125,15 +1131,13 @@ export function buildImportacionTable(
     const altKey2 = `${cleanTariffNoTariff}::${stationId}::${prod}`;
     const altKey3 = `${cleanTariffNoTariff}::${stationName.trim()}::${prod}`;
 
-    if (
-      deletedRows.includes(rowKey1) || deletedRows.includes(rowKey2) || deletedRows.includes(rowKey3) ||
-      deletedRows.includes(altKey1) || deletedRows.includes(altKey2) || deletedRows.includes(altKey3)
-    ) {
+    if (!includeInactive && isEfiRowDeleted(deletedRows, tarifaName, stationId, prod, stationName)) {
       return;
     }
 
-    const ov = overrides[rowKey2] || overrides[rowKey1] || overrides[rowKey3] ||
+    const savedOverride = overrides[rowKey2] || overrides[rowKey1] || overrides[rowKey3] ||
                overrides[altKey2] || overrides[altKey1] || overrides[altKey3];
+    const ov = mergeEfiRowConfig(addedConfig, savedOverride);
 
     const finalCodeA = ov?.codeA ?? codeA;
     const finalProd = ov?.prod ?? prod;
@@ -1156,6 +1160,7 @@ export function buildImportacionTable(
       tarifaName
     ]);
     pendingPrices.push({ row: rows[rows.length - 1], config: ov, base });
+    rowIdentities.add(identity);
   };
 
   const effectiveImportStations = typeof window !== 'undefined' ? getImportStations() : IMPORT_STATIONS_56;
@@ -1229,10 +1234,9 @@ export function buildImportacionTable(
         ar.pvp,
         ar.stationName,
         ar.pago,
-        ar.tarifa
+        ar.tarifa,
+        ar
       );
-      const pending = pendingPrices[pendingPrices.length - 1];
-      if (pending && pending.row[8] === ar.tarifa && pending.row[1] === ar.stationId && !pending.config) pending.config = ar;
     });
   }
 
@@ -1265,7 +1269,7 @@ export function buildImportacionTable(
         }
 
         const tariffName = cleanName.startsWith('TARIFA') ? cleanName : `TARIFA ${cleanName}`;
-        if (deletedTariffs.includes(tariffName)) return;
+        if (!includeInactive && efiTariffDeleted(deletedTariffs, tariffName)) return;
 
         const mod = modConfig[cTariff.id] || modConfig[cTariff.name];
         const markup = mod?.markup !== undefined ? mod.markup : (cTariff.markup ?? 0.024);
@@ -1332,7 +1336,7 @@ export function buildImportacionTable(
     visiting.add(entry.row);
     const cfg = entry.config;
     let result: number | null = entry.base;
-    if (cfg?.priceMode === 'SOURCE' || (cfg?.sourceType && cfg.sourceType !== 'MANUAL')) {
+    if (cfg?.priceMode === 'SOURCE' || (cfg?.priceMode !== 'DIRECT' && cfg?.sourceType && cfg.sourceType !== 'MANUAL')) {
       if (cfg.sourceType?.startsWith('EFI_')) {
         const targets = pendingPrices.filter(other => other.row[1] === entry.row[1] && other.row[2] === entry.row[2] && `EFI_${normalizePriceName(String(other.row[8])).replace(/[^a-zA-Z0-9]/g, '_')}` === cfg.sourceType);
         result = targets.length === 1 ? calculate(targets[0]) : null;

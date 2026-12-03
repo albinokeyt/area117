@@ -60,7 +60,7 @@ test('only designated users can change definitions, sources, resets and EFI rule
   assert.throws(() => assertFormulaPermission(before, { [key]: { A: f('2') } }, user), FormulaPermissionError);
   assert.doesNotThrow(() => assertFormulaPermission(before, { [key]: { A: { ...f('1'), evaluatedValue: 4 } }, efi_compras_data: { any: 'edit' } }, user));
   assert.doesNotThrow(() => assertFormulaPermission(before, {}, { ...user, canManageFormulas: true }));
-  for (const k of ['efi_pdf_station_source_mapping_v1','efi_sabana_tariff_source_mapping_v1','efi_export_custom_overrides_v1','efi_sabana_custom_block_tariffs_v1','efi_custom_tariffs_catalog_v5','efi_export_deleted_rows_v1']) {
+  for (const k of ['efi_pdf_station_source_mapping_v1','efi_sabana_tariff_source_mapping_v1','efi_export_custom_overrides_v1','efi_export_tariffs_v1','efi_sabana_custom_block_tariffs_v1','efi_custom_tariffs_catalog_v5','efi_export_deleted_rows_v1']) {
     assert.throws(() => assertFormulaPermission({}, { [k]: { rule: 'changed' } }, user), FormulaPermissionError);
   }
 });
