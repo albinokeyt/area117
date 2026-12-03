@@ -3,7 +3,8 @@ import { addClosingTable, closingPrice, registerClosingSheets } from '@/lib/clos
 
 import { getImportStations } from '@/lib/stationsService';
 import { stationIdentity } from '@/lib/livePriceSources';
-import { flushPendingSync } from '@/lib/serverSyncService';
+import { flushPendingSync, getReviewSnapshot, commitReviewedPatch } from '@/lib/serverSyncService';
+import { addEfiRow, createEfiTariff, setEfiRowActive, setEfiTariffActive, EFI_TARIFFS_KEY, EFI_ADDED_KEY, EFI_DELETED_KEY, EFI_DELETED_TARIFFS_KEY, EFI_OVERRIDES_KEY } from '@/lib/efiExportManagement';
 import { workspaceStorage } from '@/lib/workspaceStorage';
 
 import React, { useState, useEffect, useMemo } from 'react';
@@ -179,11 +180,15 @@ export function Comp2EfiExporter({ selectedDate, isActive = true }: Comp2Props) 
     });
   }, [dataRows, searchTerm, tariffFilter, productFilter, pagoFilter]);
 
+  useEffect(() => { setCurrentPage(1); }, [searchTerm, tariffFilter, productFilter]);
+
   // Pagination calculation
   const totalPages = useMemo(() => {
     if (rowsPerPage === -1) return 1;
     return Math.max(1, Math.ceil(filteredDataRows.length / rowsPerPage));
   }, [filteredDataRows.length, rowsPerPage]);
+
+  useEffect(() => { setCurrentPage(page => Math.min(page, totalPages)); }, [totalPages]);
 
   const paginatedRows = useMemo(() => {
     if (rowsPerPage === -1) return filteredDataRows;
@@ -205,12 +210,15 @@ export function Comp2EfiExporter({ selectedDate, isActive = true }: Comp2Props) 
     try {
       const raw = workspaceStorage.getItem('efi_export_custom_overrides_v1');
       const currentOverrides: Record<string, EfiExportRowOverride> = raw ? JSON.parse(raw) : {};
+      if (scope === 'ROW' && !previewRows.slice(1).some(row => `${row[8]}::${row[1]}::${row[2]}` === key)) {
+        throw new Error('Esta fila no está incluida en la tarifa. Inclúyela desde Gestionar estaciones.');
+      }
 
       if (scope === 'ROW') {
         currentOverrides[key] = override;
       } else if (scope === 'TARIFF' && targetTariff) {
-        getImportStations().filter(st => !st.isZero).forEach((st) => {
-          const k = `${targetTariff}::${st.id}::${override.prod ?? 1}`;
+        previewRows.slice(1).filter(row => row[8] === targetTariff && row[2] === (override.prod ?? 1)).forEach((row) => {
+          const k = `${targetTariff}::${row[1]}::${row[2]}`;
           currentOverrides[k] = { ...override };
         });
       } else if (scope === 'STATION' && targetStation) {
@@ -219,8 +227,8 @@ export function Comp2EfiExporter({ selectedDate, isActive = true }: Comp2Props) 
           (s) => stationIdentity(s.name) === stationIdentity(cleanSt)
         );
         if (stObj) {
-          allTariffsList.forEach((t) => {
-            const k = `${t}::${stObj.id}::${override.prod ?? 1}`;
+          previewRows.slice(1).filter(row => row[1] === stObj.id && row[2] === (override.prod ?? 1)).forEach((row) => {
+            const k = `${row[8]}::${stObj.id}::${row[2]}`;
             currentOverrides[k] = { ...override };
           });
         }
@@ -237,96 +245,50 @@ export function Comp2EfiExporter({ selectedDate, isActive = true }: Comp2Props) 
     }
   };
 
-  const handleAddRow = (newRow: EfiExportAddedRow) => {
+  const commitManagement = async (change: (state: Record<string, any>) => Record<string, any>) => {
     try {
-      const raw = workspaceStorage.getItem('efi_export_added_rows_v1');
-      const added: EfiExportAddedRow[] = raw ? JSON.parse(raw) : [];
-      added.push(newRow);
-      workspaceStorage.setItem('efi_export_added_rows_v1', JSON.stringify(added));
-      window.dispatchEvent(new Event('efi_export_updated'));
-      setRefreshTrigger((prev) => prev + 1);
-    } catch (e) {
-      console.error('Error al añadir fila:', e);
+      const snapshot = await getReviewSnapshot();
+      await commitReviewedPatch(change(snapshot.data), snapshot);
+      setExportError('');
+    } catch (error) {
+      setExportError('No se pudo guardar en PostgreSQL: ' + (error as Error).message);
+      throw error;
     }
   };
 
-  const handleAddTariffBlock = (
-    tariffName: string,
-    codeA: number,
-    prod: number,
-    pago: string,
-    markup: number,
-    sourceType?: string
-  ) => {
-    try {
-      const raw = workspaceStorage.getItem('efi_export_added_rows_v1');
-      const added: EfiExportAddedRow[] = raw ? JSON.parse(raw) : [];
+  const managementRows = useMemo(() => showModifierModal
+    ? buildImportacionTable(selectedDate, validFromDate, finalDate, true, true) : [],
+    [showModifierModal, selectedDate, validFromDate, finalDate, refreshTrigger]);
 
-      getImportStations().forEach((st) => {
-        if (st.isZero) return;
-        added.push({
-          id: `block_${tariffName}_${st.id}_${Date.now()}`,
-          codeA,
-          stationId: st.id,
-          prod,
-          initialDate: validFromDate,
-          finalDate: finalDate,
-          pvp: 0, priceMode: 'SOURCE', sourceType: sourceType || 'COMPRAS_VENTA_SUGERIDO', markupDiff: Number((markup * 1.21).toFixed(6)),
-          stationName: st.name,
-          pago,
-          tarifa: tariffName,
-        });
-      });
-
-      workspaceStorage.setItem('efi_export_added_rows_v1', JSON.stringify(added));
-      window.dispatchEvent(new Event('efi_export_updated'));
-      setRefreshTrigger((prev) => prev + 1);
-    } catch (e) {
-      console.error('Error al añadir bloque de tarifa:', e);
-    }
+  const handleAddRow = async (newRow: EfiExportAddedRow) => {
+    await commitManagement(state => addEfiRow(state, newRow, buildImportacionTable(selectedDate, validFromDate, finalDate, true, true)));
+    setSearchTerm(''); setProductFilter('ALL'); setTariffFilter(newRow.tarifa); setCurrentPage(1);
   };
 
-  const handleDeleteRow = (rowKey: string) => {
-    try {
-      const raw = workspaceStorage.getItem('efi_export_deleted_rows_v1');
-      const deleted: string[] = raw ? JSON.parse(raw) : [];
-      if (!deleted.includes(rowKey)) {
-        deleted.push(rowKey);
-      }
-      workspaceStorage.setItem('efi_export_deleted_rows_v1', JSON.stringify(deleted));
-      window.dispatchEvent(new Event('efi_export_updated'));
-      setRefreshTrigger((prev) => prev + 1);
-    } catch (e) {
-      console.error('Error al eliminar fila:', e);
-    }
+  const handleAddTariffBlock = async (name: string, codeA: number, prod: number, pago: string, markup: number, sourceType = 'UNASSIGNED') => {
+    await commitManagement(state => createEfiTariff(state,
+      { name, codeA, prod, pago, sourceType, markupDiff: Number((markup * 1.21).toFixed(6)) },
+      getImportStations(), buildImportacionTable(selectedDate, validFromDate, finalDate, true, true), validFromDate, finalDate));
+    setSearchTerm(''); setProductFilter('ALL'); setTariffFilter(name); setCurrentPage(1);
   };
 
-  const handleDeleteTariffBlock = (tariffName: string) => {
-    try {
-      const raw = workspaceStorage.getItem('efi_export_deleted_tariffs_v1');
-      const deleted: string[] = raw ? JSON.parse(raw) : [];
-      if (!deleted.includes(tariffName)) {
-        deleted.push(tariffName);
-      }
-      workspaceStorage.setItem('efi_export_deleted_tariffs_v1', JSON.stringify(deleted));
-      window.dispatchEvent(new Event('efi_export_updated'));
-      setRefreshTrigger((prev) => prev + 1);
-    } catch (e) {
-      console.error('Error al eliminar bloque de tarifa:', e);
-    }
+  const handleSetRowActive = async (rowKey: string, active: boolean) => {
+    await commitManagement(state => {
+      const rows = buildImportacionTable(selectedDate, validFromDate, finalDate, true, true);
+      const row = rows.slice(1).find(r => `${r[8]}::${r[1]}::${r[2]}` === rowKey);
+      if (!row) throw new Error('Esta fila ya no existe. Vuelve a abrir la gestión de estaciones.');
+      return setEfiRowActive(state, row, active, rows);
+    });
   };
-
-  const handleResetAll = () => {
-    try {
-      workspaceStorage.removeItem('efi_export_custom_overrides_v1');
-      workspaceStorage.removeItem('efi_export_added_rows_v1');
-      workspaceStorage.removeItem('efi_export_deleted_rows_v1');
-      workspaceStorage.removeItem('efi_export_deleted_tariffs_v1');
-      window.dispatchEvent(new Event('efi_export_updated'));
-      setRefreshTrigger((prev) => prev + 1);
-    } catch (e) {
-      console.error('Error al restablecer EFI export:', e);
-    }
+  const handleDeleteRow = (rowKey: string) => handleSetRowActive(rowKey, false);
+  const handleSetTariffActive = async (name: string, active: boolean) => {
+    await commitManagement(state => setEfiTariffActive(state, name, active));
+    if (!active && tariffFilter === name) { setTariffFilter('ALL'); setCurrentPage(1); }
+  };
+  const handleDeleteTariffBlock = (name: string) => handleSetTariffActive(name, false);
+  const handleResetAll = async () => {
+    await commitManagement(() => Object.fromEntries([EFI_TARIFFS_KEY, EFI_ADDED_KEY, EFI_DELETED_KEY, EFI_DELETED_TARIFFS_KEY, EFI_OVERRIDES_KEY].map(key => [key, null])));
+    setSearchTerm(''); setProductFilter('ALL'); setTariffFilter('ALL'); setCurrentPage(1);
   };
 
   // Export handlers with exact preview synchronization
@@ -418,7 +380,7 @@ Estimado equipo, los precios del día han sido actualizados en EFI DATA OIL:
                 {allTariffsList.length} Bloques de Tarifas
               </span>
               <span className="bg-slate-800/80 text-emerald-300 font-mono px-2.5 py-1 rounded-lg border border-slate-700 font-bold">
-                56 Estaciones Sincronizadas
+                {getImportStations().filter(st => !st.isZero).length} Estaciones Sincronizadas
               </span>
             </div>
           </div>
@@ -900,6 +862,9 @@ Estimado equipo, los precios del día han sido actualizados en EFI DATA OIL:
           }}
           selectedDate={selectedDate}
           previewRows={previewRows}
+          managementRows={managementRows}
+          onSetRowActive={handleSetRowActive}
+          onSetTariffActive={handleSetTariffActive}
           columnInitialDate={validFromDate}
           columnFinalDate={finalDate}
           onSaveOverride={handleSaveOverride}
